@@ -115,6 +115,8 @@ export async function runAgent(opts: {
         allowDangerouslySkipPermissions: true,
         settingSources: ["project"],
         settings: { attribution: { commit: "", pr: "", sessionUrl: false } },
+        // Over stdin, not on a command line other processes could read.
+        settingsDelivery: "initialize",
         maxTurns: opts.maxTurns,
         abortController: abort,
         env: {
