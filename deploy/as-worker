@@ -1,0 +1,128 @@
+#!/bin/bash
+# Run a command as crowsnest-worker, in one hunt's sandbox.
+#
+#   sudo -u crowsnest-worker /opt/crowsnest/libexec/as-worker <hunt> [--prepare] [VAR=value ...] -- cmd args...
+#   sudo -u crowsnest-worker /opt/crowsnest/libexec/as-worker <hunt> --remove
+#
+# Every hunt's commands (the agents, and the git, npm, cargo and tar the
+# service runs on its behalf) run in a bubblewrap sandbox that sees the
+# system read-only and can write only to that hunt's own folders:
+#
+#   /srv/crowsnest/work/<hunt>    the checkout (same path inside)
+#   /srv/crowsnest/homes/<hunt>   mounted as $HOME
+#   /srv/crowsnest/tmp/<hunt>     mounted as /tmp and /var/tmp
+#
+# Other hunts' checkouts, homes and processes are not there at all, and of
+# the service's files only the repository mirrors are (read-only: checkouts
+# are cloned from them and borrow their objects). The shared cache (npm's
+# downloads) is writable only with --prepare, which the service uses to set
+# up a fresh checkout of the default branch before any agent touches it.
+#
+# The environment is rebuilt from scratch: sudo drops the caller's, and only
+# the VAR=value pairs given here (a hunt's proxy token, say) are added.
+# --remove deletes a hunt's checkout and scratch but keeps its Claude
+# sessions, so a later review round can still resume them.
+set -euo pipefail
+umask 027
+
+WORK=/srv/crowsnest/work
+HOMES=/srv/crowsnest/homes
+TMPS=/srv/crowsnest/tmp
+CACHE=/srv/crowsnest/cache
+REPOS=/var/lib/crowsnest/repos
+APP=/opt/crowsnest/app
+RUST=/opt/rust
+HOME_IN=/var/lib/crowsnest-worker
+
+die() { echo "as-worker: $*" >&2; exit 64; }
+
+hunt=${1:-}
+[[ "$hunt" =~ ^([0-9a-f]{6}|selftest)$ ]] || die "expected a hunt id, got: ${hunt:-nothing}"
+shift
+work=$WORK/$hunt home=$HOMES/$hunt tmp=$TMPS/$hunt
+
+if [ "${1:-}" = "--remove" ]; then
+  rm -rf --one-file-system -- "$work" "$tmp"
+  if [ -d "$home" ]; then
+    find "$home" -mindepth 1 -maxdepth 1 ! -name .claude -exec rm -rf --one-file-system -- {} +
+  fi
+  exit 0
+fi
+
+prepare=0
+if [ "${1:-}" = "--prepare" ]; then prepare=1; shift; fi
+
+envs=(
+  "HOME=$HOME_IN"
+  "USER=crowsnest-worker"
+  "PATH=$RUST/cargo/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin"
+  "LANG=C.UTF-8"
+  "CI=1"
+  "TMPDIR=/tmp"
+  "RUSTUP_HOME=$RUST/rustup"
+  "RUSTUP_TOOLCHAIN=stable"
+  "CARGO_HOME=$HOME_IN/.cargo"
+  "GOPATH=$HOME_IN/go"
+  "GOFLAGS=-modcacherw"
+)
+[ "$prepare" = 1 ] && envs+=("npm_config_cache=$CACHE/npm")
+while [ $# -gt 0 ] && [ "$1" != "--" ]; do
+  case "$1" in
+    *=*) envs+=("$1") ;;
+    *) die "expected VAR=value or --, got: $1" ;;
+  esac
+  shift
+done
+[ "${1:-}" = "--" ] || die "missing --"
+shift
+
+# The hunt's folders. Their parents belong to the worker and are never
+# mounted in a sandbox, so no agent can swap one for a link.
+for d in "$work" "$home" "$tmp"; do
+  [ -L "$d" ] && die "$d is a symlink"
+  mkdir -p "$d"
+done
+mkdir -p "$CACHE/npm"
+if [ ! -e "$home/.gitconfig" ]; then
+  # The mirrors belong to the service; git clones from them only if trusted.
+  # Ubuntu 24.04's git has no path globs here, and inside the sandbox the
+  # only repositories not the worker's own are those read-only mirrors.
+  printf '[user]\n\tname = Crowsnest\n\temail = crowsnest@nostr.invalid\n[safe]\n\tdirectory = *\n' > "$home/.gitconfig"
+fi
+
+# The commands run where they were asked to, if that is inside the checkout.
+cwd=$work
+case "$PWD/" in "$work/"*) cwd=$PWD ;; esac
+
+# No --disable-userns: it writes /proc/sys, which is read-only in an LXC.
+# A namespace made inside the sandbox can't loosen it anyway: the kernel
+# locks the mounts it inherits, read-only flags included (the self-test in
+# src/sandbox.ts checks).
+args=(
+  --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try
+  --die-with-parent --new-session --cap-drop ALL
+  --hostname "crowsnest-$hunt"
+  --ro-bind /usr /usr
+  --ro-bind /etc /etc
+  --tmpfs /etc/crowsnest
+  --dev /dev
+  --tmpfs /dev/shm
+  --proc /proc
+  --ro-bind-try /sys /sys
+  --ro-bind "$APP" "$APP"
+  --ro-bind-try "$RUST" "$RUST"
+  --ro-bind "$REPOS" "$REPOS"
+  --bind "$work" "$work"
+  --bind "$home" "$HOME_IN"
+  --bind "$tmp" /tmp
+  --bind "$tmp" /var/tmp
+)
+if [ "$prepare" = 1 ]; then args+=(--bind "$CACHE" "$CACHE"); else args+=(--ro-bind "$CACHE" "$CACHE"); fi
+# Ubuntu's merged /usr: /bin, /lib and friends are links into it.
+for d in /bin /sbin /lib /lib32 /lib64 /libx32; do
+  if [ -L "$d" ]; then args+=(--symlink "$(readlink "$d")" "$d")
+  elif [ -d "$d" ]; then args+=(--ro-bind "$d" "$d"); fi
+done
+args+=(--chdir "$cwd")
+
+exec env -i "${envs[@]}" /usr/bin/bwrap "${args[@]}" -- "$@"

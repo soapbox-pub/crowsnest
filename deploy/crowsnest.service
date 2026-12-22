@@ -1,0 +1,25 @@
+[Unit]
+Description=Crowsnest, Soapbox's AI security agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=crowsnest
+Group=crowsnest
+WorkingDirectory=/opt/crowsnest/app
+EnvironmentFile=/etc/crowsnest/env
+Environment=NODE_ENV=production
+Environment=HOME=/var/lib/crowsnest
+Environment=PATH=/opt/crowsnest/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/local/bin/node src/main.ts
+Restart=always
+RestartSec=10
+# Workers are separate processes under sudo; stopping the service stops them.
+KillMode=control-group
+TimeoutStopSec=30
+UMask=0027
+NoNewPrivileges=no
+
+[Install]
+WantedBy=multi-user.target
